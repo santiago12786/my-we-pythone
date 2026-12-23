@@ -513,11 +513,7 @@ with seccion("La prenda", "prenda", "Paso 1", "Pega un anuncio o escribe los dat
     producto = col2.text_input("Nombre o modelo", key="producto")
     estado = st.text_input("Estado (nueva, poco uso, con manchas...)", key="estado")
 
-    with st.expander("📋 Pegar un anuncio"):
-        st.text_area("Texto del anuncio", key="anuncio")
-        st.button("Rellenar con la IA", on_click=rellenar)
-        if st.session_state.get("aviso"):
-            st.info(st.session_state.pop("aviso"))
+ 
 
     with st.expander("🔗 Analizar un enlace de Vinted"):
         st.text_input("URL del anuncio", key="url_vinted", placeholder="https://www.vinted.es/items/...")
