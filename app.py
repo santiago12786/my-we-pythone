@@ -1,10 +1,12 @@
 import base64
 import io
 import json
+import re
 from pathlib import Path
 from urllib.parse import urlencode
 
 import pandas as pd
+import requests
 import streamlit as st
 from google import genai
 from PIL import Image, ImageOps
@@ -120,6 +122,62 @@ def rellenar():
         st.session_state.aviso = "Datos rellenados. Revísalos."
     except Exception as error:
         st.session_state.aviso = explicar(error)
+
+
+def comparar_precios_vinted():
+    """Intenta leer precios visibles de resultados públicos de Vinted España."""
+    marca = st.session_state.get("marca", "").strip()
+    producto = st.session_state.get("producto", "").strip()
+    busqueda = " ".join(x for x in (marca, producto) if x).strip()
+    if not busqueda:
+        st.session_state["comparacion_vinted"] = {
+            "error": "Escribe primero la marca o el modelo de la prenda."
+        }
+        return
+
+    url = "https://www.vinted.es/catalog?" + urlencode({
+        "search_text": busqueda, "order": "relevance"
+    })
+    try:
+        respuesta = requests.get(
+            url,
+            headers={
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120 Safari/537.36",
+                "Accept-Language": "es-ES,es;q=0.9,en;q=0.8",
+            },
+            timeout=15,
+        )
+        if respuesta.status_code != 200:
+            raise ValueError(f"Vinted ha respondido con el código {respuesta.status_code}.")
+
+        html = respuesta.text
+        # Busca importes en euros presentes en la página recibida.
+        encontrados = re.findall(r"(?<![\w])([0-9]{1,4}(?:[.,][0-9]{1,2})?)\s*€", html)
+        precios = []
+        for valor in encontrados:
+            numero = a_numero(valor)
+            if 1 <= numero <= 2000 and numero not in precios:
+                precios.append(numero)
+
+        if len(precios) < 3:
+            raise ValueError(
+                "Vinted no ha mostrado suficientes precios legibles. Puede haber bloqueado la consulta."
+            )
+
+        # Limitamos el conjunto para evitar que textos ajenos a anuncios distorsionen la media.
+        precios = precios[:40]
+        media = sum(precios) / len(precios)
+        st.session_state["venta"] = round(media, 2)
+        st.session_state["comparacion_vinted"] = {
+            "media": round(media, 2),
+            "cantidad": len(precios),
+            "precios": precios,
+            "url": url,
+        }
+    except Exception as error:
+        st.session_state["comparacion_vinted"] = {
+            "error": str(error), "url": url
+        }
 
 
 def analizar_oportunidad(fotos_prenda):
@@ -320,6 +378,19 @@ with st.container():
         datos_col, res_col = st.columns(2, gap="medium")
         with datos_col, st.container(key="tarjeta_numeros"):
             st.markdown("**Tus números**")
+            st.button("🔎 Buscar precios similares en Vinted", on_click=comparar_precios_vinted)
+            comparacion = st.session_state.get("comparacion_vinted", {})
+            if comparacion.get("error"):
+                st.warning(comparacion["error"])
+                if comparacion.get("url"):
+                    st.link_button("Abrir búsqueda en Vinted", comparacion["url"])
+            elif comparacion.get("media"):
+                st.success(
+                    f"Media detectada: {comparacion['media']:.2f} € "
+                    f"({comparacion['cantidad']} precios encontrados). "
+                    "Se ha puesto en Venta estimada."
+                )
+                st.caption("Es una lectura automática de la página, no una comparación verificada de anuncios vendidos.")
             compra = st.number_input("Compra (€)", min_value=0.0, step=1.0, key="compra")
             venta = st.number_input("Venta estimada (€)", min_value=0.0, step=1.0, key="venta")
             gastos = st.number_input("Otros gastos (€)", min_value=0.0, step=0.5, key="gastos")
