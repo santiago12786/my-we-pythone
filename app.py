@@ -65,13 +65,15 @@ def explicar(error):
 
 
 def nueva_prenda():
-    for campo in ("marca", "producto", "estado", "anuncio"):
+    for campo in ("marca", "producto", "estado", "anuncio", "url_vinted"):
         st.session_state[campo] = ""
     st.session_state.compra = st.session_state.venta = st.session_state.gastos = 0.0
     st.session_state.chat = []
     st.session_state.anterior = None
     st.session_state.enviadas = []
     st.session_state["resultado_oportunidad"] = ""
+    for campo in ("busqueda_visual", "busqueda_url", "analisis_visual", "datos_url_vinted", "comparacion_vinted"):
+        st.session_state.pop(campo, None)
     st.session_state.ronda = st.session_state.get("ronda", 0) + 1
 
 
@@ -124,14 +126,137 @@ def rellenar():
         st.session_state.aviso = explicar(error)
 
 
+def identificar_prenda_por_foto(fotos_prenda):
+    """Usa Gemini Vision para describir la prenda y crear términos de búsqueda."""
+    if not fotos_prenda:
+        st.session_state["analisis_visual"] = {
+            "error": "Sube al menos una foto antes de identificar la prenda."
+        }
+        return
+
+    instrucciones = """Analiza las fotos de una prenda para buscarla en tiendas de segunda mano.
+Devuelve SOLO un JSON válido con estas claves: marca, tipo, modelo_probable,
+color, detalles_visuales, busqueda_vinted, busqueda_modelo_web.
+No inventes un modelo exacto. Si no puedes identificarlo, deja modelo_probable vacío.
+La búsqueda Vinted debe ser corta y contener palabras útiles (marca, tipo, color,
+detalles distintivos), sin frases largas. La búsqueda web puede incluir el posible modelo."""
+    entrada = [{"type": "text", "text": instrucciones}]
+    for _, contenido in fotos_prenda:
+        entrada.append({"type": "image", "data": base64.b64encode(contenido).decode("utf-8"),
+                        "mime_type": "image/jpeg"})
+    try:
+        cliente = genai.Client(api_key=st.secrets["GEMINI_API_KEY"])
+        with st.spinner("La IA está identificando la prenda a partir de las fotos..."):
+            respuesta = cliente.interactions.create(model=MODELO, input=entrada)
+        salida = respuesta.output_text
+        datos = json.loads(salida[salida.index("{"):salida.rindex("}") + 1])
+        busqueda = str(datos.get("busqueda_vinted") or "").strip()
+        if not busqueda:
+            busqueda = " ".join(str(datos.get(k) or "").strip()
+                                for k in ("marca", "tipo", "color", "detalles_visuales")).strip()
+        datos["busqueda_vinted"] = busqueda
+
+        # Rellenar los campos principales con lo que la IA haya podido reconocer.
+        marca_detectada = str(datos.get("marca") or "").strip()
+        modelo_detectado = str(datos.get("modelo_probable") or "").strip()
+        tipo_detectado = str(datos.get("tipo") or "").strip()
+        color_detectado = str(datos.get("color") or "").strip()
+        detalles_detectados = str(datos.get("detalles_visuales") or "").strip()
+
+        if marca_detectada:
+            st.session_state["marca"] = marca_detectada
+
+        partes_producto = [modelo_detectado or tipo_detectado, color_detectado,
+                           detalles_detectados]
+        producto_detectado = " · ".join(x for x in partes_producto if x)
+        if producto_detectado:
+            st.session_state["producto"] = producto_detectado
+
+        st.session_state["analisis_visual"] = datos
+        st.session_state["busqueda_visual"] = busqueda
+        st.session_state.pop("busqueda_url", None)
+    except Exception as error:
+        st.session_state["analisis_visual"] = {"error": explicar(error)}
+
+
+def leer_url_vinted():
+    """Intenta extraer título y descripción pública de un anuncio de Vinted."""
+    url = st.session_state.get("url_vinted", "").strip()
+    if not url.startswith(("https://www.vinted.es/", "https://vinted.es/")):
+        st.session_state["datos_url_vinted"] = {"error": "Pega un enlace válido de Vinted España."}
+        return
+    try:
+        respuesta = requests.get(url, headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120 Safari/537.36",
+            "Accept-Language": "es-ES,es;q=0.9,en;q=0.8",
+        }, timeout=15)
+        if respuesta.status_code != 200:
+            raise ValueError(f"Vinted ha respondido con el código {respuesta.status_code}.")
+        pagina = respuesta.text
+        def meta(propiedad):
+            patrones = [
+                rf'<meta[^>]+property=["\']{re.escape(propiedad)}["\'][^>]+content=["\']([^"\']*)',
+                rf'<meta[^>]+content=["\']([^"\']*)["\'][^>]+property=["\']{re.escape(propiedad)}["\']',
+            ]
+            for patron in patrones:
+                hallado = re.search(patron, pagina, re.I)
+                if hallado:
+                    return hallado.group(1)
+            return ""
+        titulo = meta("og:title")
+        descripcion = meta("og:description")
+        imagen_url = meta("og:image")
+        if not titulo:
+            hallado = re.search(r"<title[^>]*>(.*?)</title>", pagina, re.I | re.S)
+            titulo = hallado.group(1).strip() if hallado else ""
+        titulo = re.sub(r"\s+", " ", titulo)
+        descripcion = re.sub(r"\s+", " ", descripcion)
+        if not titulo and not descripcion:
+            raise ValueError("Vinted no ha dejado leer los datos del anuncio. Puede bloquear el acceso automático.")
+
+        texto = " ".join(x for x in (titulo, descripcion) if x)
+        datos_identificados = {}
+        # Si Vinted publica la foto principal, Gemini también intenta reconocer la prenda por imagen.
+        if imagen_url.startswith("https://"):
+            try:
+                foto_respuesta = requests.get(imagen_url, headers={"User-Agent": "Mozilla/5.0"}, timeout=12)
+                foto_respuesta.raise_for_status()
+                foto_jpg = preparar_foto(io.BytesIO(foto_respuesta.content))
+                entrada = [{"type": "text", "text": (
+                    "Identifica esta prenda para buscarla. Contexto del anuncio: " + texto +
+                    "\nDevuelve solo JSON válido con marca, tipo, modelo_probable, color, "
+                    "busqueda_vinted y busqueda_modelo_web. No inventes un modelo exacto.")},
+                    {"type": "image", "data": base64.b64encode(foto_jpg).decode("utf-8"),
+                     "mime_type": "image/jpeg"}]
+                cliente = genai.Client(api_key=st.secrets["GEMINI_API_KEY"])
+                respuesta_ia = cliente.interactions.create(model=MODELO, input=entrada)
+                salida_ia = respuesta_ia.output_text
+                datos_identificados = json.loads(salida_ia[salida_ia.index("{"):salida_ia.rindex("}") + 1])
+            except Exception:
+                # El título y la descripción siguen siendo útiles aunque no se pueda leer la foto.
+                datos_identificados = {}
+
+        busqueda = str(datos_identificados.get("busqueda_vinted") or titulo or descripcion[:180]).strip()
+        st.session_state["datos_url_vinted"] = {
+            "titulo": titulo, "descripcion": descripcion, "url": url,
+            "identificacion": datos_identificados
+        }
+        st.session_state["busqueda_url"] = busqueda
+        st.session_state.pop("busqueda_visual", None)
+    except Exception as error:
+        st.session_state["datos_url_vinted"] = {"error": str(error), "url": url}
+
+
 def comparar_precios_vinted():
     """Intenta leer precios visibles de resultados públicos de Vinted España."""
+    visual = st.session_state.get("busqueda_visual", "").strip()
+    datos_url = st.session_state.get("busqueda_url", "").strip()
     marca = st.session_state.get("marca", "").strip()
     producto = st.session_state.get("producto", "").strip()
-    busqueda = " ".join(x for x in (marca, producto) if x).strip()
+    busqueda = visual or datos_url or " ".join(x for x in (marca, producto) if x).strip()
     if not busqueda:
         st.session_state["comparacion_vinted"] = {
-            "error": "Escribe primero la marca o el modelo de la prenda."
+            "error": "Primero identifica la prenda con una foto, pega un enlace de Vinted o escribe la marca/modelo."
         }
         return
 
@@ -348,11 +473,7 @@ with seccion("La prenda", "prenda", "Paso 1", "Pega un anuncio o escribe los dat
         if st.session_state.get("aviso"):
             st.info(st.session_state.pop("aviso"))
 
-    col1, col2 = st.columns(2)
-    marca = col1.text_input("Marca", key="marca")
-    producto = col2.text_input("Nombre o modelo", key="producto")
-    estado = st.text_input("Estado (nueva, poco uso, con manchas...)", key="estado")
-    subidas = st.file_uploader(f"Fotos de la prenda (máximo {MAX_FOTOS})",
+    subidas = st.file_uploader(f"📸 Primero, sube fotos de la prenda (máximo {MAX_FOTOS})",
                                type=["jpg", "jpeg", "png", "webp"],
                                accept_multiple_files=True,
                                key=f"fotos_{st.session_state.ronda}")
@@ -366,6 +487,59 @@ with seccion("La prenda", "prenda", "Paso 1", "Pega un anuncio o escribe los dat
             columnas[i % 3].image(fotos[-1][1], caption=f"Foto {i + 1}")
         except Exception:
             st.warning(f"No puedo abrir {archivo.name}.")
+
+    if st.button("🧠 Analizar foto y rellenar los datos"):
+        identificar_prenda_por_foto(fotos)
+        st.rerun()
+
+    analisis_visual = st.session_state.get("analisis_visual", {})
+    if analisis_visual.get("error"):
+        st.warning(analisis_visual["error"])
+    elif analisis_visual:
+        st.success("La IA ha analizado las fotos. Revisa los datos: el modelo puede ser una identificación probable.")
+        st.write({k: v for k, v in analisis_visual.items()
+                  if k not in ("busqueda_vinted", "busqueda_modelo_web") and v})
+        busqueda_foto = analisis_visual.get("busqueda_vinted", "")
+        busqueda_modelo = analisis_visual.get("busqueda_modelo_web", "")
+        if busqueda_foto:
+            st.link_button("Buscar prendas visualmente parecidas en Vinted",
+                           "https://www.vinted.es/catalog?" + urlencode({"search_text": busqueda_foto, "order": "relevance"}))
+        if busqueda_modelo:
+            st.link_button("Buscar el posible modelo exacto en Google",
+                           "https://www.google.com/search?" + urlencode({"q": busqueda_modelo}))
+
+    col1, col2 = st.columns(2)
+    marca = col1.text_input("Marca", key="marca")
+    producto = col2.text_input("Nombre o modelo", key="producto")
+    estado = st.text_input("Estado (nueva, poco uso, con manchas...)", key="estado")
+
+    with st.expander("📋 Pegar un anuncio"):
+        st.text_area("Texto del anuncio", key="anuncio")
+        st.button("Rellenar con la IA", on_click=rellenar)
+        if st.session_state.get("aviso"):
+            st.info(st.session_state.pop("aviso"))
+
+    with st.expander("🔗 Analizar un enlace de Vinted"):
+        st.text_input("URL del anuncio", key="url_vinted", placeholder="https://www.vinted.es/items/...")
+        if st.button("Leer datos del anuncio"):
+            leer_url_vinted()
+        datos_anuncio_url = st.session_state.get("datos_url_vinted", {})
+        if datos_anuncio_url.get("error"):
+            st.warning(datos_anuncio_url["error"])
+            if datos_anuncio_url.get("url"):
+                st.link_button("Abrir anuncio en Vinted", datos_anuncio_url["url"])
+        elif datos_anuncio_url.get("titulo"):
+            st.success("He podido leer información pública del anuncio.")
+            st.write("**Título:**", datos_anuncio_url.get("titulo", "No disponible"))
+            if datos_anuncio_url.get("descripcion"):
+                st.write("**Descripción:**", datos_anuncio_url["descripcion"])
+            identificacion_url = datos_anuncio_url.get("identificacion", {})
+            if identificacion_url:
+                st.write("**Identificación por foto del anuncio:**", identificacion_url)
+            consulta_web = identificacion_url.get("busqueda_modelo_web") or datos_anuncio_url.get("titulo", "")
+            st.link_button("Buscar esa prenda en Google",
+                           "https://www.google.com/search?" + urlencode({"q": consulta_web}))
+            st.caption("Se usa la información pública y, si Vinted deja acceder, su foto principal. No se puede garantizar el acceso a todos los datos ni identificar siempre el modelo exacto.")
 
 with st.container():
     calcular = seccion("¿Cuánto ganas?", "calcular", "Calculadora", "El resultado cambia mientras escribes.")
@@ -390,7 +564,7 @@ with st.container():
                     f"({comparacion['cantidad']} precios encontrados). "
                     "Se ha puesto en Venta estimada."
                 )
-                st.caption("Es una lectura automática de la página, no una comparación verificada de anuncios vendidos.")
+                st.caption("La búsqueda puede usar la descripción obtenida de las fotos o del enlace. La lectura de precios no verifica que todos los anuncios sean realmente comparables ni que estén vendidos.")
             compra = st.number_input("Compra (€)", min_value=0.0, step=1.0, key="compra")
             venta = st.number_input("Venta estimada (€)", min_value=0.0, step=1.0, key="venta")
             gastos = st.number_input("Otros gastos (€)", min_value=0.0, step=0.5, key="gastos")
