@@ -109,7 +109,9 @@ def rellenar():
                 '{"marca": "", "modelo": "", "estado": "", "precio": 0}. '
                 'Si un dato no aparece, déjalo vacío o en 0. No inventes.\n\n' + texto)
     try:
-        cliente = genai.Client()
+        cliente = genai.Client(
+    api_key=st.secrets["GEMINI_API_KEY"]
+)
         respuesta = cliente.interactions.create(model=MODELO, input=pregunta)
         salida = respuesta.output_text
         datos = json.loads(salida[salida.index("{"):salida.rindex("}") + 1])
@@ -356,7 +358,9 @@ with st.container():
                     extra["previous_interaction_id"] = st.session_state.anterior
                 try:
                     with st.spinner("Pensando..."):
-                        cliente = genai.Client()
+                        cliente = genai.Client(
+    api_key=st.secrets["GEMINI_API_KEY"]
+)
                         respuesta = cliente.interactions.create(
                             model=MODELO, input=entrada,
                             system_instruction=INSTRUCCIONES, **extra)
