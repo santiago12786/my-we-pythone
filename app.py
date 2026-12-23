@@ -58,7 +58,7 @@ def explicar(error):
     if "503" in texto:
         return "La IA está saturada. Prueba en un minuto."
     if "API key" in texto or "API_KEY" in texto:
-        return "No encuentro tu clave o no es válida. Revisa el paso de setx."
+        return "No encuentro tu clave o no es válida. Revisa la configuración de secretos."
     return f"No ha funcionado: {texto}"
 
 
@@ -69,6 +69,7 @@ def nueva_prenda():
     st.session_state.chat = []
     st.session_state.anterior = None
     st.session_state.enviadas = []
+    st.session_state["resultado_oportunidad"] = ""
     st.session_state.ronda = st.session_state.get("ronda", 0) + 1
 
 
@@ -109,9 +110,7 @@ def rellenar():
                 '{"marca": "", "modelo": "", "estado": "", "precio": 0}. '
                 'Si un dato no aparece, déjalo vacío o en 0. No inventes.\n\n' + texto)
     try:
-        cliente = genai.Client(
-    api_key=st.secrets["GEMINI_API_KEY"]
-)
+        cliente = genai.Client(api_key=st.secrets["GEMINI_API_KEY"])
         respuesta = cliente.interactions.create(model=MODELO, input=pregunta)
         salida = respuesta.output_text
         datos = json.loads(salida[salida.index("{"):salida.rindex("}") + 1])
@@ -121,6 +120,60 @@ def rellenar():
         st.session_state.aviso = "Datos rellenados. Revísalos."
     except Exception as error:
         st.session_state.aviso = explicar(error)
+
+
+def analizar_oportunidad(fotos_prenda):
+    """Analiza la prenda, sus fotos y los números introducidos por el usuario."""
+    prompt = f"""
+{INSTRUCCIONES}
+
+Analiza esta oportunidad de compra para revender en Vinted España.
+
+Marca: {st.session_state.get('marca', '')}
+Modelo o producto: {st.session_state.get('producto', '')}
+Estado indicado: {st.session_state.get('estado', '')}
+Precio de compra: {st.session_state.get('compra', 0)} €
+Precio de venta estimado por el usuario: {st.session_state.get('venta', 0)} €
+Otros gastos: {st.session_state.get('gastos', 0)} €
+
+Quiero que respondas con estos apartados:
+1. **Qué prenda parece ser:** marca, tipo, color y detalles visibles.
+2. **Defectos:** manchas, roturas, desgaste u otros problemas. Di en qué foto se ven.
+3. **Originalidad:** valoración orientativa de 0 a 10 y qué detalles habría que comprobar.
+   No afirmes que es auténtica ni falsa si las fotos no lo permiten.
+4. **Precio de reventa:** estima un rango razonable solo como orientación.
+   No digas que has consultado Vinted ni inventes anuncios o precios actuales.
+5. **Beneficio estimado:** calcula venta menos compra y gastos usando el precio de venta
+   que he indicado. Si no he indicado precio de venta, dilo.
+6. **Precio máximo de compra:** calcula cuánto podría pagar para intentar ganar al menos
+   8 € después de los gastos, usando el precio de venta indicado.
+7. **Veredicto:** COMPRAR, REGATEAR o PASAR.
+8. **Nota de oportunidad:** de 0 a 10.
+9. **Motivo:** explicación breve y clara.
+
+Si faltan datos importantes, indícalo. No inventes información.
+Responde en español y de forma ordenada.
+"""
+
+    entrada = [{"type": "text", "text": prompt}]
+    for _, contenido in fotos_prenda:
+        entrada.append({
+            "type": "image",
+            "data": base64.b64encode(contenido).decode("utf-8"),
+            "mime_type": "image/jpeg"
+        })
+
+    try:
+        cliente = genai.Client(api_key=st.secrets["GEMINI_API_KEY"])
+        with st.spinner("Gemini está analizando la prenda y sus fotos..."):
+            respuesta = cliente.interactions.create(
+                model=MODELO,
+                input=entrada,
+                system_instruction=INSTRUCCIONES
+            )
+        st.session_state["resultado_oportunidad"] = respuesta.output_text
+    except Exception as error:
+        st.error(explicar(error))
 
 
 ESTILO = """<style>
@@ -220,10 +273,13 @@ def seccion(titulo, ancla, etiqueta, texto):
                 unsafe_allow_html=True)
     return st.container()
 
+
 st.session_state.setdefault("chat", [])
 st.session_state.setdefault("anterior", None)
 st.session_state.setdefault("enviadas", [])
 st.session_state.setdefault("ronda", 0)
+st.session_state.setdefault("resultado_oportunidad", "")
+
 with seccion("La prenda", "prenda", "Paso 1", "Pega un anuncio o escribe los datos a mano."), \
         st.container(key="tarjeta_prenda"):
     st.button("🧹 Nueva prenda", on_click=nueva_prenda)
@@ -323,7 +379,8 @@ with st.container():
 
     with chat:
         mensaje = None
-        a, b, c = st.columns(3)
+        a, b, c, d = st.columns(4)
+
         if a.button("Valorar prenda"):
             mensaje = VALORAR
         if b.button("Escribir anuncio"):
@@ -332,14 +389,21 @@ with st.container():
             st.session_state.chat = []
             st.session_state.anterior = None
             st.session_state.enviadas = []
+            st.session_state["resultado_oportunidad"] = ""
+        if d.button("Analizar oportunidad"):
+            analizar_oportunidad(fotos)
+
+        if st.session_state.get("resultado_oportunidad"):
+            with st.expander("📊 Resultado del análisis de compra", expanded=True):
+                st.markdown(st.session_state["resultado_oportunidad"])
 
         caja = st.container()
         escrito = st.chat_input("Escribe tu respuesta o pregunta")
         mensaje = escrito or mensaje
 
         with caja:
-            for quien, texto in st.session_state.chat:
-                st.chat_message(quien).markdown(texto)
+            for quien, texto_chat in st.session_state.chat:
+                st.chat_message(quien).markdown(texto_chat)
 
             if mensaje:
                 visible = "Valora esta prenda." if mensaje == VALORAR else mensaje
@@ -358,9 +422,7 @@ with st.container():
                     extra["previous_interaction_id"] = st.session_state.anterior
                 try:
                     with st.spinner("Pensando..."):
-                        cliente = genai.Client(
-    api_key=st.secrets["GEMINI_API_KEY"]
-)
+                        cliente = genai.Client(api_key=st.secrets["GEMINI_API_KEY"])
                         respuesta = cliente.interactions.create(
                             model=MODELO, input=entrada,
                             system_instruction=INSTRUCCIONES, **extra)
